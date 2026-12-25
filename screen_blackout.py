@@ -25,7 +25,7 @@ if sys.platform != "win32":
     raise SystemExit("此程序仅支持 Windows。")
 
 APP_TITLE = "Screen Blackout"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 DEFAULT_HOTKEY = "Ctrl+Alt+B"
 CONFIG_FILENAME = "config.json"
 ICON_FILENAME = "256x256.ico"
@@ -63,6 +63,7 @@ WM_HOTKEY_MODS = WM_APP + 12
 WM_HOTKEY_ERROR = WM_APP + 13
 WM_HOTKEY_SAVE = WM_APP + 14
 WM_HOTKEY_CANCEL = WM_APP + 15
+WM_BLACKOUT_WAKE = WM_APP + 16
 
 TRAY_ICON_ID = 1
 IDM_TOGGLE = 1001
@@ -1064,7 +1065,7 @@ class BlackoutApp:
     def _announce(self) -> None:
         log(f"{APP_TITLE} 已启动")
         log(f"  切换黑屏：{self.config.hotkey}")
-        log("  黑屏时按 Esc 也可恢复显示")
+        log("  黑屏时按任意键即可恢复显示")
         log("  系统托盘图标：左键切换黑屏；右键菜单可自定义快捷键或退出程序")
         log("  按 Ctrl+C 或关闭此窗口也可退出程序")
 
@@ -1324,9 +1325,9 @@ class BlackoutApp:
         )
         if not hook:
             log(
-                "警告：安装键盘捕获钩子失败"
+                "警告：安装键盘钩子失败"
                 f"（{_format_win_error(ctypes.get_last_error())}），"
-                "快捷键录制可能无法接收按键。"
+                "黑屏时可能无法用任意键唤醒，快捷键录制也可能无法接收按键。"
             )
             return
         self._kb_hook = hook
@@ -1396,15 +1397,23 @@ class BlackoutApp:
 
     def _keyboard_hook_proc(self, ncode: int, wparam: int, lparam: int) -> int:
         try:
-            if ncode == HC_ACTION and self._hotkey_dialog_hwnd:
-                kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                vk = int(kb.vkCode)
-                if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                    self._handle_hook_key(vk, True)
-                elif wparam in (WM_KEYUP, WM_SYSKEYUP):
-                    self._handle_hook_key(vk, False)
-                # 对话框打开期间吞掉所有键盘消息，避免触发其他程序的快捷键或系统按键。
-                return 1
+            if ncode == HC_ACTION:
+                if self._hotkey_dialog_hwnd:
+                    kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    vk = int(kb.vkCode)
+                    if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        self._handle_hook_key(vk, True)
+                    elif wparam in (WM_KEYUP, WM_SYSKEYUP):
+                        self._handle_hook_key(vk, False)
+                    # 对话框打开期间吞掉所有键盘消息，避免触发其他程序的快捷键或系统按键。
+                    return 1
+                if self.overlays and wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    # 黑屏时按任意键即可唤醒，并吞掉这次按键，避免传给下面的程序。
+                    if self.controller_hwnd:
+                        user32.PostMessageW(
+                            self.controller_hwnd, WM_BLACKOUT_WAKE, 0, 0
+                        )
+                    return 1
         except Exception as exc:
             self._report_internal_error(exc)
         return user32.CallNextHookEx(None, ncode, wparam, lparam)
@@ -1765,6 +1774,9 @@ class BlackoutApp:
                 elif wparam == HOTKEY_ESCAPE:
                     self._hide_blackout()
                 return 0
+            if msg == WM_BLACKOUT_WAKE:
+                self._hide_blackout()
+                return 0
             if msg == WM_TRAYICON:
                 if self._hotkey_dialog_hwnd:
                     # 自定义快捷键窗口打开时不响应托盘切换，避免黑屏盖住对话框。
@@ -1790,7 +1802,10 @@ class BlackoutApp:
                 user32.DestroyWindow(hwnd)
                 return 0
             if msg == WM_DESTROY:
-                user32.PostQuitMessage(0)
+                # 清理阶段销毁窗口时不能再 PostQuitMessage，
+                # 否则残留的 WM_QUIT 会让“重启”后新建实例的消息循环立刻退出。
+                if not self._cleaned:
+                    user32.PostQuitMessage(0)
                 return 0
             if self._taskbar_created_msg and msg == self._taskbar_created_msg:
                 # Explorer 重启后托盘图标会消失，需要重新添加。
@@ -1809,7 +1824,7 @@ class BlackoutApp:
                     user32.SetCursor(None)
                     return 1
                 return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
-            if msg == WM_KEYDOWN and wparam == VK_ESCAPE:
+            if msg in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 self._hide_blackout()
                 return 0
             if msg == WM_CLOSE:
@@ -1936,18 +1951,18 @@ class BlackoutApp:
         if self.config.hide_cursor:
             user32.SetCursor(None)
 
-        # 即使焦点没能落到黑屏窗口，Esc 也能全局退出黑屏。
-        ctypes.set_last_error(0)
-        if user32.RegisterHotKey(
-            self.controller_hwnd, HOTKEY_ESCAPE, MOD_NOREPEAT, VK_ESCAPE
-        ):
-            self._registered.add(HOTKEY_ESCAPE)
+        # 即使焦点没能落到黑屏窗口，任意键也能全局唤醒。
+        if not self._kb_hook:
+            self._install_keyboard_hook()
 
     def _hide_blackout(self) -> None:
         if HOTKEY_ESCAPE in self._registered:
             if self.controller_hwnd:
                 user32.UnregisterHotKey(self.controller_hwnd, HOTKEY_ESCAPE)
             self._registered.discard(HOTKEY_ESCAPE)
+
+        if not self._hotkey_dialog_hwnd:
+            self._uninstall_keyboard_hook()
 
         windows, self.overlays = self.overlays, []
         for hwnd in windows:
