@@ -145,6 +145,7 @@ VK_SHIFT = 0x10
 VK_CONTROL = 0x11
 VK_MENU = 0x12
 VK_ESCAPE = 0x1B
+VK_SPACE = 0x20
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
 VK_LSHIFT = 0xA0
@@ -1065,7 +1066,7 @@ class BlackoutApp:
     def _announce(self) -> None:
         log(f"{APP_TITLE} 已启动")
         log(f"  切换黑屏：{self.config.hotkey}")
-        log("  黑屏时按任意键即可恢复显示")
+        log("  黑屏时按空格键即可恢复显示")
         log("  系统托盘图标：左键切换黑屏；右键菜单可自定义快捷键或退出程序")
         log("  按 Ctrl+C 或关闭此窗口也可退出程序")
 
@@ -1327,7 +1328,7 @@ class BlackoutApp:
             log(
                 "警告：安装键盘钩子失败"
                 f"（{_format_win_error(ctypes.get_last_error())}），"
-                "黑屏时可能无法用任意键唤醒，快捷键录制也可能无法接收按键。"
+                "黑屏时可能无法用空格键唤醒，快捷键录制也可能无法接收按键。"
             )
             return
         self._kb_hook = hook
@@ -1407,13 +1408,18 @@ class BlackoutApp:
                         self._handle_hook_key(vk, False)
                     # 对话框打开期间吞掉所有键盘消息，避免触发其他程序的快捷键或系统按键。
                     return 1
-                if self.overlays and wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                    # 黑屏时按任意键即可唤醒，并吞掉这次按键，避免传给下面的程序。
-                    if self.controller_hwnd:
-                        user32.PostMessageW(
-                            self.controller_hwnd, WM_BLACKOUT_WAKE, 0, 0
-                        )
-                    return 1
+                if self.overlays:
+                    kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    if int(kb.vkCode) == VK_SPACE:
+                        if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                            # 黑屏时只有空格键可以唤醒，并吞掉这次按键，避免传给下面的程序。
+                            if self.controller_hwnd:
+                                user32.PostMessageW(
+                                    self.controller_hwnd, WM_BLACKOUT_WAKE, 0, 0
+                                )
+                            return 1
+                        if wparam in (WM_KEYUP, WM_SYSKEYUP):
+                            return 1
         except Exception as exc:
             self._report_internal_error(exc)
         return user32.CallNextHookEx(None, ncode, wparam, lparam)
@@ -1824,7 +1830,7 @@ class BlackoutApp:
                     user32.SetCursor(None)
                     return 1
                 return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
-            if msg in (WM_KEYDOWN, WM_SYSKEYDOWN):
+            if msg in (WM_KEYDOWN, WM_SYSKEYDOWN) and wparam == VK_SPACE:
                 self._hide_blackout()
                 return 0
             if msg == WM_CLOSE:
@@ -1922,7 +1928,7 @@ class BlackoutApp:
 
         self.overlays = created
 
-        # 先无激活地显示所有黑屏窗口，再激活主显示器窗口（用于接收 Esc）。
+        # 先无激活地显示所有黑屏窗口，再激活主显示器窗口（用于接收空格键）。
         for hwnd in created:
             user32.SetWindowPos(
                 hwnd,
@@ -1951,7 +1957,7 @@ class BlackoutApp:
         if self.config.hide_cursor:
             user32.SetCursor(None)
 
-        # 即使焦点没能落到黑屏窗口，任意键也能全局唤醒。
+        # 即使焦点没能落到黑屏窗口，空格键也能全局唤醒。
         if not self._kb_hook:
             self._install_keyboard_hook()
 
